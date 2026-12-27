@@ -2,7 +2,6 @@
 // host-RAM VisionStore, and OpenAI / Anthropic MediaHook for TP1 / TP2 / TP4.
 #pragma once
 
-#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -116,7 +115,6 @@ class MuseVisionStore {
   std::unique_ptr<MuseVisionEncoder> enc_;
   int64_t vocab_ = 0;
   int64_t max_pixels_ = 1048576;
-  std::shared_ptr<std::atomic<int64_t>> kept_bytes_ = std::make_shared<std::atomic<int64_t>>(0);  // images kept for a late encode
   core::LazyMediaStore lazy_;
 };
 

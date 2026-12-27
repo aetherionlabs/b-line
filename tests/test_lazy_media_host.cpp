@@ -227,6 +227,80 @@ void many_at_once() {
   expect(st.ahead_rows == 0 && st.images == 0 && st.spans == 0, "and nothing left over");
 }
 
+// What the encodes are made from: counted once per image, from the first request that names it to the last.
+void sources_are_counted_once() {
+  constexpr int64_t kCap = 10000;
+  std::atomic<int64_t> alive{0};  // bytes that really exist
+  struct Source {
+    std::atomic<int64_t> &alive;
+    int64_t n;
+    Source(std::atomic<int64_t> &a, int64_t b) : alive(a), n(b) { alive += n; }
+    ~Source() { alive -= n; }
+  };
+  LazyMediaStore s(kWidth, 60, kIds, bytes_of(20) * 2, kCap);  // room for 3 images ahead and 2 cached: most views encode again
+  auto take = [&](uint64_t img, int64_t bytes, LazyMediaStore::AddResult &r, bool fail = false) {
+    auto e = [src = std::make_shared<Source>(alive, bytes), enc = encoder(img, 20), fail]() -> LazyMediaStore::EmbPtr {
+      if (fail) throw std::runtime_error("broken image");
+      return enc();
+    };
+    return s.add(MediaHash128{img, ~img}, 20, std::move(e), r, bytes);
+  };
+  const auto counted = [&] { return s.stats().source_bytes; };
+
+  bool ok = true;
+  for (int turn = 0; turn < 50; ++turn) {
+    std::vector<LazyMediaStore::AddResult> req(10);
+    for (uint64_t k = 0; k < 10; ++k) ok = take(k + 1, 1000, req[k]) && ok;
+    for (int rep = 0; rep < 3; ++rep)
+      for (uint64_t k = 0; k < 10; ++k) ok = process(s, req[k].base, k + 1, 20, 7) && counted() == 10000 && alive == 10000 && ok;
+  }
+  expect(ok && s.stats().late_encodes > 500, "sources: loaded, evicted and loaded again, the count stays what is kept");
+  expect(counted() == 0 && alive == 0, "sources: 0 after the last request");
+
+  {
+    LazyMediaStore::AddResult a, b, c, d;
+    const bool first = take(1, 6000, a), again = take(1, 6000, b);
+    expect(first && again && counted() == 6000 && alive == 6000, "sources: an image two requests name is kept and counted once");
+    const bool big = take(2, 5000, c);
+    expect(!big && c.sources_full && !c.lease && counted() == 6000 && alive == 6000, "sources: past the limit an image is refused, uncounted");
+    expect(take(3, 4000, d) && counted() == 10000, "sources: the rest of the limit is still there for a smaller one");
+    a.lease.reset();
+    expect(counted() == 10000 && process(s, b.base, 1, 20, 20), "sources: the first request leaves, the second still has its image");
+    b.lease.reset();
+    expect(counted() == 4000 && alive == 4000, "sources: the last one gives them back");
+  }
+  for (int i = 0; i < 20; ++i) {
+    LazyMediaStore::AddResult r;
+    try {
+      take(50, 1000, r, true);
+    } catch (const std::exception &) {
+    }
+  }
+  expect(counted() == 0 && alive == 0, "sources: 0 after failed encodes");
+
+  std::atomic<int> wrong{0}, refused{0};
+  std::vector<std::thread> t;
+  for (int w = 0; w < 8; ++w)
+    t.emplace_back([&, w] {
+      for (int round = 0; round < 200; ++round) {
+        std::vector<LazyMediaStore::AddResult> req(6);
+        for (int k = 0; k < 6; ++k) {
+          const auto img = static_cast<uint64_t>((w + round + k) % 14 + 1);  // 14,000 bytes of images against 10,000
+          if (!take(img, 1000, req[k])) {
+            ++refused;
+            if (!req[k].sources_full) ++wrong;
+          } else if (!process(s, req[k].base, img, 20, 7)) {
+            ++wrong;
+          }
+          if (counted() > kCap) ++wrong;
+        }
+      }
+    });
+  for (auto &x : t) x.join();
+  expect(wrong == 0 && counted() == 0 && alive == 0,
+         "sources: 8 threads sharing images, never past the limit and 0 at the end (" + std::to_string(refused) + " refused)");
+}
+
 }  // namespace
 
 int main() {
@@ -237,6 +311,7 @@ int main() {
   a_lease_outlives_the_store();
   the_engine_goes_first();
   many_at_once();
+  sources_are_counted_once();
   std::printf("%s\n", g_failures ? "FAILED" : "all passed");
   return g_failures ? 1 : 0;
 }

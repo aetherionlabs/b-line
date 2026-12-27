@@ -7,6 +7,8 @@
 //
 //   add()   (request threads) names an image. A new image is encoded here, ahead of its turn, while the rows held that way
 //           fit `ahead_rows`; past that, and for an image whose rows a prompt already used, nothing is encoded.
+//           What the encode is made from stays in RAM while a request names the image: `source_cap` bytes at most, counted
+//           once per image however many requests name it.
 //   view()  (engine thread) returns the rows of an id: held, cached, or encoded now from the image's source.
 //
 // view() returns a hold: the rows stay valid while the caller keeps it, whatever the cache drops meanwhile.
@@ -48,6 +50,7 @@ class LazyMediaStore {
     std::shared_ptr<void> lease;  // the ids are valid while it lives; it may outlive the store
     int64_t base = 0;
     Added how = Added::Deferred;
+    bool sources_full = false;  // add() returned false because of source_cap
   };
   struct View {
     const uint16_t *data = nullptr;
@@ -59,22 +62,30 @@ class LazyMediaStore {
     int64_t ahead_rows = 0;  // rows held for prompts that have not reached them
     size_t images = 0;       // distinct images named by live requests
     size_t spans = 0;
+    int64_t source_bytes = 0;   // kept to encode those images from
     uint64_t late_encodes = 0;  // encoded by view()
   };
 
-  LazyMediaStore(int width, int64_t ahead_rows, int64_t id_space, size_t cache_bytes = media_emb_cache_default_bytes())
-      : width_(width), st_(std::make_shared<State>(ahead_rows, id_space, cache_bytes)) {}
+  LazyMediaStore(int width, int64_t ahead_rows, int64_t id_space, size_t cache_bytes = media_emb_cache_default_bytes(),
+                 int64_t source_cap = INT64_MAX)
+      : width_(width), st_(std::make_shared<State>(ahead_rows, id_space, cache_bytes, source_cap)) {}
 
   int64_t id_space() const { return st_->id_space; }
   int64_t ahead_rows() const { return st_->ahead_cap; }
 
-  // n = the image's row count, known without encoding. Throws what encode throws; returns false when no ids are free.
-  bool add(MediaHash128 hash, int n, Encode encode, AddResult &out) {
+  // n = the image's row count, known without encoding; source_bytes = what `encode` keeps in RAM. Throws what encode throws;
+  // returns false when no ids are free or the sources take too much (out.sources_full). An image a live request already
+  // names brings no new source: its `encode` is dropped and costs nothing.
+  bool add(MediaHash128 hash, int n, Encode encode, AddResult &out, int64_t source_bytes = 0) {
     std::shared_ptr<Item> it;
     int64_t base = -1;
     bool ahead = false;
     {
       std::lock_guard<std::mutex> lk(st_->mu);
+      if (!st_->items.count(hash) && source_bytes > st_->source_cap - st_->sources) {
+        out.sources_full = true;
+        return false;  // nothing was counted, so a refused image never crowds out another one
+      }
       base = st_->alloc_ids(n);
       if (base < 0) return false;
       auto &slot = st_->items[hash];
@@ -83,11 +94,14 @@ class LazyMediaStore {
         slot->hash = hash;
         slot->n = n;
         slot->encode = std::move(encode);
+        slot->source_bytes = source_bytes;
+        st_->sources += source_bytes;
       }
       it = slot;
       ++it->refs;
       st_->spans.emplace(base, Span{n, it});
     }
+    encode = nullptr;  // (a second copy of a known image's source goes now, not after the wait for its encode)
     // from here on the lease gives everything back, also when encode throws
     out.lease = std::shared_ptr<void>(nullptr, [st = st_, base](void *) { st->release(base); });
     out.base = base;
@@ -159,7 +173,7 @@ class LazyMediaStore {
 
   Stats stats() const {
     std::lock_guard<std::mutex> lk(st_->mu);
-    return Stats{st_->held, st_->items.size(), st_->spans.size(), st_->late_encodes};
+    return Stats{st_->held, st_->items.size(), st_->spans.size(), st_->sources, st_->late_encodes};
   }
 
  private:
@@ -167,6 +181,7 @@ class LazyMediaStore {
     MediaHash128 hash;
     int n = 0;
     Encode encode;
+    int64_t source_bytes = 0;  // counted in State::sources from the first add() to the last release()
     std::mutex load_mu;  // one encode per image; taken before the gate, never under State::mu
     // under State::mu:
     int refs = 0;
@@ -180,13 +195,15 @@ class LazyMediaStore {
   };
   struct State {
     static constexpr size_t kUsedMax = 65536;
-    State(int64_t ahead, int64_t ids, size_t cache_bytes) : cache(cache_bytes), ahead_cap(ahead), id_space(ids) {
+    State(int64_t ahead, int64_t ids, size_t cache_bytes, int64_t max_sources)
+        : cache(cache_bytes), ahead_cap(ahead), id_space(ids), source_cap(max_sources) {
       free_ids.emplace(0, ids);
     }
     std::mutex mu;
     MediaEmbLruCache<Emb> cache;  // its own lock, always inside mu or alone
-    const int64_t ahead_cap, id_space;
+    const int64_t ahead_cap, id_space, source_cap;
     int64_t held = 0;
+    int64_t sources = 0;  // sum of Item::source_bytes over items
     uint64_t late_encodes = 0;
     std::map<int64_t, int64_t> free_ids;  // start -> length, never adjacent
     std::map<int64_t, Span> spans;
@@ -232,6 +249,7 @@ class LazyMediaStore {
       spans.erase(s);
       if (--gone->refs == 0) {
         unpin(*gone);
+        sources -= gone->source_bytes;
         items.erase(gone->hash);
       }
       auto next = free_ids.lower_bound(start);

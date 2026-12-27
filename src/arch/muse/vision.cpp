@@ -6,7 +6,6 @@
 #include <sycl/sycl.hpp>
 
 #include <algorithm>
-#include <atomic>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -1099,31 +1098,26 @@ static int64_t image_id_space(int64_t vocab) {
   return std::min<int64_t>(int64_t{1} << 30, std::numeric_limits<int32_t>::max() - vocab);
 }
 
-MuseVisionStore::MuseVisionStore(std::unique_ptr<MuseVisionEncoder> enc, int64_t vocab, int64_t max_pixels, int max_images)
-    : enc_(std::move(enc)), vocab_(vocab), max_pixels_(max_pixels),
-      lazy_(enc_->config().text_hidden,
-            static_cast<int64_t>(std::max(1, max_images)) *
-                max_image_tokens(enc_->config().patch_size * enc_->config().merge_size, max_pixels),
-            image_id_space(vocab)) {}
-
 namespace {
 
 // All live requests' kept images together. A request of 1M image tokens keeps ~2.5 GiB of shrunk pixels at most.
 constexpr int64_t kMaxKeptBytes = int64_t{8} << 30;
 
+}  // namespace
+
+MuseVisionStore::MuseVisionStore(std::unique_ptr<MuseVisionEncoder> enc, int64_t vocab, int64_t max_pixels, int max_images)
+    : enc_(std::move(enc)), vocab_(vocab), max_pixels_(max_pixels),
+      lazy_(enc_->config().text_hidden,
+            static_cast<int64_t>(std::max(1, max_images)) *
+                max_image_tokens(enc_->config().patch_size * enc_->config().merge_size, max_pixels),
+            image_id_space(vocab), core::media_emb_cache_default_bytes(), kMaxKeptBytes) {}
+
+namespace {
+
 struct Kept {
-  explicit Kept(std::shared_ptr<std::atomic<int64_t>> t) : total(std::move(t)) {}
-  ~Kept() { *total -= counted; }
-  Kept(const Kept &) = delete;
-  Kept &operator=(const Kept &) = delete;
-  bool count(int64_t max) {
-    counted = static_cast<int64_t>(file.size() + img.rgb.size());
-    return (*total += counted) <= max;
-  }
-  std::shared_ptr<std::atomic<int64_t>> total;
-  int64_t counted = 0;
   std::string file;
   util::Image img;
+  int64_t bytes() const { return static_cast<int64_t>(file.capacity() + img.rgb.capacity()); }
 };
 
 util::Image shrink(const util::Image &img, int h, int w) {
@@ -1156,7 +1150,7 @@ bool MuseVisionStore::add_image(util::Image &&img, server::MediaHook::Source &&s
   // What a late encode, on the engine thread, starts from: the file as sent when it is small and quick to decode, else the pixels,
   // shrunk to the encoder's size when larger. So a small file that unpacks to a huge picture costs little RAM while the
   // request lives, and the engine never waits for ffmpeg. The usual encode, before add() returns, has the original at hand.
-  auto kept = std::make_shared<Kept>(kept_bytes_);
+  auto kept = std::make_shared<Kept>();
   if (src.native && !src.bytes.empty() && static_cast<int64_t>(w) * h <= 4 * max_pixels_ && src.bytes.size() <= img.rgb.size()) {
     kept->file = std::move(src.bytes);
   } else if (static_cast<int64_t>(w) * h <= max_pixels_) {
@@ -1171,13 +1165,9 @@ bool MuseVisionStore::add_image(util::Image &&img, server::MediaHook::Source &&s
       return false;
     }
   }
-  if (!kept->count(kMaxKeptBytes)) {
-    status = 503;
-    err = "the images of all running requests take too much memory; retry later or send fewer images";
-    return false;
-  }
+  const int64_t kept_bytes = kept->bytes();
   const auto now = std::make_shared<util::Image>(std::move(img));
-  auto encode = [this, kept, original = std::weak_ptr<util::Image>(now), w, h]() -> core::LazyMediaStore::EmbPtr {
+  auto encode = [this, kept = std::move(kept), original = std::weak_ptr<util::Image>(now), w, h]() -> core::LazyMediaStore::EmbPtr {
     std::string why;
     util::Image again;
     const std::shared_ptr<util::Image> at_hand = original.lock();
@@ -1196,9 +1186,10 @@ bool MuseVisionStore::add_image(util::Image &&img, server::MediaHook::Source &&s
   };
   core::LazyMediaStore::AddResult r;
   try {
-    if (!lazy_.add(src.hash, n, std::move(encode), r)) {
+    if (!lazy_.add(src.hash, n, std::move(encode), r, kept_bytes)) {
       status = 503;
-      err = "no image token ids are free; retry later";
+      err = r.sources_full ? "the images of all running requests take too much memory; retry later or send fewer images"
+                           : "no image token ids are free; retry later";
       return false;
     }
   } catch (const std::exception &ex) {
